@@ -9,15 +9,15 @@ on:
       kbranch:
         description: "ACK branch matching your kernel: android12-5.10 | android13-5.15 | android14-5.15 | android14-6.1 | android15-6.6 | android16-6.12"
         required: true
-        default: "android13-5.15"
+        default: "android14-6.1"
       kcommit:
         description: "Exact ACK commit (short or full hash) from detect.sh, or 'auto' to use the newest commit on kbranch (use auto when your own commit isn't public)."
         required: true
-        default: "4ea0fcb5d1308f2f5a5dec0a3a5c8f1b261e00c7"
+        default: "c66421b170ab"
       clang_ver:
         description: "Android Clang version (e.g. clang-r450784e). See device-profile.txt / notes."
         required: true
-        default: "clang-r450784e"
+        default: "clang-r487747c"
       btf:
         description: "Keep CONFIG_DEBUG_INFO_BTF? (y = device has BTF=y)"
         required: true
@@ -25,13 +25,13 @@ on:
       lto:
         description: "LTO mode to match device: full | thin | none"
         required: true
-        default: "full"
+        default: "none"
       driver:
         description: "Driver: mt76x2u | mt76x0u | mt7601u | rt2800usb | ath9k_htc | rtl8xxxu | rtl88xxau_oot"
         required: true
-        default: "mt76x2u"
+        default: "ath9k_htc"
       match_phone:
-        description: "y = match the phone's own stock Wi-Fi stack (LED/WEXT/testmode off, CRC check, ship without mac80211). n = original behaviour."
+        description: "y = match Pixel 8 Pro stock Wi-Fi stack (NL80211_TESTMODE=y, LED/WEXT/debugfs off, strict CRC check, ship without mac80211). n = original behaviour."
         required: false
         default: "y"
       force_crc:
@@ -289,18 +289,25 @@ jobs:
             *)    : ;;
           esac
 
-          # The phone's cfg80211/mac80211 come from its vendor partition, built without
-          # wireless-extensions glue, testmode, LED triggers or debugfs. These options change
-          # struct layouts, and with them the symbol checksums, so mirror them here.
+          # Pixel 8 Pro (husky) stock vendor_dlkm cfg80211/mac80211 are built WITH
+          # CONFIG_NL80211_TESTMODE=y and WITHOUT WEXT, LED triggers, debugfs, or mesh.
+          # Also strip `select MAC80211_LEDS` from ath9k/Kconfig — otherwise `make olddefconfig`
+          # silently forces CONFIG_MAC80211_LEDS=y back on whenever CONFIG_LEDS_CLASS=y!
           if [ "$MATCH_PHONE" = "y" ]; then
+            sed -i '/select MAC80211_LEDS/d' drivers/net/wireless/ath/ath9k/Kconfig
             ./scripts/config --file out/.config \
-              -d CFG80211_WEXT -d NL80211_TESTMODE -d CFG80211_DEBUGFS \
-              -d MAC80211_LEDS -d MAC80211_DEBUGFS
+              -e NL80211_TESTMODE \
+              -d CFG80211_WEXT -d CFG80211_DEBUGFS \
+              -d MAC80211_LEDS -d MAC80211_DEBUGFS -d MAC80211_MESH
           fi
 
           make LLVM=1 ARCH=arm64 O=out olddefconfig
           echo "--- result ---"
-          grep -E "CONFIG_(CFG80211|MAC80211|MT76|RT2X00|RT2800|ATH9K|RTL8XXXU|DEBUG_INFO_BTF|LTO_CLANG)" out/.config || true
+          grep -E "CONFIG_(CFG80211|NL80211_TESTMODE|MAC80211|MT76|RT2X00|RT2800|ATH9K|RTL8XXXU|DEBUG_INFO_BTF|LTO)" out/.config || true
+          if [ "$MATCH_PHONE" = "y" ] && grep -q "^CONFIG_MAC80211_LEDS=y" out/.config; then
+            echo "::error::CONFIG_MAC80211_LEDS is still enabled after olddefconfig!"
+            exit 1
+          fi
 
       - name: Prepare kernel for external modules
         working-directory: ks
@@ -673,7 +680,13 @@ jobs:
               for n in diff[:25]:
                   print('   differs: %s  built=0x%08x phone=0x%08x' % (n, ours[n], PHONE[n]))
               bad_total = 0
-              for p in find(d, 'ath*.ko'):
+              drv_kos = [p for p in find(d, '*.ko')
+                         if os.path.basename(p) in ('ath.ko', 'ath9k_hw.ko', 'ath9k_common.ko', 'ath9k_htc.ko',
+                                                    'mt76.ko', 'mt76-usb.ko', 'mt76x02-lib.ko', 'mt76x02-usb.ko',
+                                                    'mt76x2-common.ko', 'mt76x2u.ko', 'mt76x0-common.ko', 'mt76x0u.ko',
+                                                    'mt7601u.ko', 'rt2x00lib.ko', 'rt2x00usb.ko', 'rt2800lib.ko',
+                                                    'rt2800usb.ko', 'rtl8xxxu.ko')]
+              for p in drv_kos:
                   imp = versions(p)
                   used = {n: c for n, (o, c) in imp.items() if n in PHONE}
                   wrong = [n for n, c in used.items() if c != PHONE[n]]
@@ -686,9 +699,11 @@ jobs:
                       print('   missing on phone: %s' % n)
                   bad_total += len(wrong) + len(missing)
               if bad_total == 0 and stack:
-                  print('::notice::CRC check PASSED - the drivers match the phone cfg80211/mac80211')
+                  print('::notice::CRC check PASSED - 100%% of driver symbols match the phone cfg80211/mac80211')
+                  return 0
               else:
-                  print('::warning::CRC check found %d problem symbol(s) - see the list above' % bad_total)
+                  print('::error::CRC check FAILED with %d problem symbol(s) - see the list above' % bad_total)
+                  return 1
 
           def patch(d):
               n_changed = 0
@@ -704,14 +719,15 @@ jobs:
               print('::warning::force_crc rewrote %d checksum(s); layouts that really differ can crash the kernel' % n_changed)
 
           if __name__ == '__main__':
-              {'check': check, 'patch': patch}[sys.argv[1]](sys.argv[2])
+              rc = {'check': check, 'patch': patch}[sys.argv[1]](sys.argv[2])
+              sys.exit(rc or 0)
           CRC_TOOL
 
-          python3 crc_tool.py check ks/out
           if [ "$FORCE_CRC" = "y" ]; then
+            python3 crc_tool.py check ks/out || true
             python3 crc_tool.py patch ks/out
-            python3 crc_tool.py check ks/out
           fi
+          python3 crc_tool.py check ks/out
 
       - name: Build out-of-tree Realtek driver
         if: ${{ github.event.inputs.driver == 'rtl88xxau_oot' }}
@@ -757,7 +773,7 @@ jobs:
 
       - name: Package Magisk/KernelSU module
         id: pkg
-        if: always()
+        if: success()
         run: |
           set -e
           COMMIT="${KCOMMIT:-${{ github.event.inputs.kcommit }}}"
@@ -775,7 +791,7 @@ jobs:
             mt76x0u)  DRVNAME=mt76x0u;  LEAF=mt76x0u.ko;  FW="mediatek/mt7610u.bin"; USBID="0e8d:7610" ;;
             mt7601u)  DRVNAME=mt7601u;  LEAF=mt7601u.ko;  FW="mediatek/mt7601u.bin"; USBID="148f:7601" ;;
             rt2800usb) DRVNAME=rt2800usb; LEAF=rt2800usb.ko; FW=""; USBID="148f:5370" ;;
-            ath9k_htc) DRVNAME=ath9k_htc; LEAF=ath9k_htc.ko; FW="ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw"; USBID="0cf3:9271" ;;
+            ath9k_htc) DRVNAME=ath9k_htc; LEAF=ath9k_htc.ko; FW="ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw htc_9271.fw htc_7010.fw"; USBID="0cf3:9271" ;;
             rtl8xxxu) DRVNAME=rtl8xxxu; LEAF=rtl8xxxu.ko; FW=""; USBID="0bda:8178" ;;
             *) echo "packaging: unsupported driver $DRIVER for Magisk zip (in-tree only)"; exit 0 ;;
           esac
@@ -791,11 +807,12 @@ jobs:
           fi
           cp ko/Module.symvers "$PKG/modules/" 2>/dev/null || true
 
-          # firmware (fetched from linux-firmware)
+          # firmware (fetched from linux-firmware, preserving subdirectories like ath9k_htc/)
           LF="https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main"
           for f in $FW; do
-            out="$PKG/firmware/$(basename "$f")"
-            curl -fsSL "$LF/$f" -o "$out" && echo "fw: $(basename "$f")" || echo "WARN: fw $f missing"
+            out="$PKG/firmware/$f"
+            mkdir -p "$(dirname "$out")"
+            curl -fsSL "$LF/$f" -o "$out" && echo "fw: $f" || echo "WARN: fw $f missing"
           done
 
           # module.prop (your design - commit hash in id/version, warning in desc)
@@ -803,7 +820,7 @@ jobs:
           id=gki_usb_wifi_${SHORT}_${DRIVER}
           name=GKI USB Wi-Fi (${DRIVER})
           version=${SHORT}
-          versionCode=1
+          versionCode=2
           author=markatsos
           description=Loads ${DRIVER} on kernel ACK commit ${SHORT}. DO NOT flash on a different kernel — module_layout CRC must match or it won't load.
           PROP
@@ -813,10 +830,95 @@ jobs:
               -e "s|__DRV_KO__|$LEAF|" \
               -e "s|__DRV_NAME__|$DRVNAME|" \
               packaging/service.sh > "$PKG/service.sh"
-          # insmod does not resolve dependencies, so load the ath9k family in order
-          sed -i 's#"\$KMOD"/mt76.ko#"$KMOD"/ath.ko "$KMOD"/ath9k_hw.ko "$KMOD"/ath9k_common.ko "$KMOD"/ath9k_htc.ko "$KMOD"/mt76.ko#' "$PKG/service.sh"
-          grep -c 'ath9k_hw.ko' "$PKG/service.sh" || echo "WARN: load-order patch not applied"
-          cp packaging/uninstall.sh "$PKG/uninstall.sh"
+          # Patch service.sh:
+          # 1) Stage firmware into /data/vendor/firmware (or /data/local/tmp/fw fallback)
+          #    preserving subdirectories (ath9k_htc/htc_9271-1.4.0.fw), with vendor SELinux context,
+          #    and prepend to firmware_class/parameters/path without wiping stock vendor paths.
+          # 2) Load ath9k modules in dependency order (ath -> ath9k_hw -> ath9k_common -> ath9k_htc)
+          #    and log insmod stderr on failure instead of swallowing errors.
+          cat > patch_svc.py <<'PATCH_SVC'
+          import sys
+          p = sys.argv[1]
+          txt = open(p).read()
+
+          old_fw_block = '\n'.join([
+              'FWDIR=/data/local/tmp/fw',
+              'mkdir -p "$FWDIR"',
+              'for f in "$FW"/*; do',
+              '  [ -e "$f" ] || continue',
+              '  b=$(basename "$f")',
+              '  cp "$f" "$FWDIR/$b"',
+              '  chmod 644 "$FWDIR/$b"',
+              '  chcon u:object_r:vendor_file:s0 "$FWDIR/$b" 2>/dev/null',
+              'done',
+              'echo "$FWDIR" > /sys/module/firmware_class/parameters/path 2>/dev/null',
+              'log "firmware staged at $FWDIR"',
+          ])
+
+          new_fw_block = '\n'.join([
+              'FWDIR=/data/vendor/firmware',
+              'mkdir -p "$FWDIR" 2>/dev/null || FWDIR=/data/local/tmp/fw',
+              'mkdir -p "$FWDIR"',
+              'if [ -d "$FW" ]; then',
+              '  cp -rf "$FW"/. "$FWDIR"/',
+              '  chmod -R 644 "$FWDIR" 2>/dev/null',
+              '  chmod 755 "$FWDIR" "$FWDIR/ath9k_htc" "$FWDIR/mediatek" 2>/dev/null',
+              '  chcon -R u:object_r:vendor_fw_file:s0 "$FWDIR" 2>/dev/null || chcon -R u:object_r:vendor_file:s0 "$FWDIR" 2>/dev/null',
+              'fi',
+              'OLD_FWP=$(cat /sys/module/firmware_class/parameters/path 2>/dev/null | tr -d "\\n")',
+              'case ",$OLD_FWP," in',
+              '  *,"$FWDIR",*) NEW_FWP="$OLD_FWP" ;;',
+              '  ",,")         NEW_FWP="$FWDIR,/vendor/firmware,/vendor_dlkm/firmware" ;;',
+              '  *)            NEW_FWP="$FWDIR,$OLD_FWP" ;;',
+              'esac',
+              'printf "%s" "$NEW_FWP" > /sys/module/firmware_class/parameters/path 2>/dev/null',
+              'log "firmware staged at $FWDIR (path=$NEW_FWP)"',
+          ])
+
+          assert old_fw_block in txt, 'old_fw_block not found in service.sh'
+          txt = txt.replace(old_fw_block, new_fw_block, 1)
+
+          old_loop = '\n'.join([
+              r'for m in "$KMOD"/mac80211.ko "$KMOD"/mt76.ko "$KMOD"/mt76-usb.ko \\',
+              r'         "$KMOD"/mt76x02-lib.ko "$KMOD"/mt76x02-usb.ko \\',
+              r'         "$KMOD"/mt76x2-common.ko "$KMOD"/*.ko ; do',
+              r'  [ -e "$m" ] || continue',
+              r'  base=$(basename "$m" .ko); lsn=$(echo "$base" | tr ' + "'-' '_'" + r')',
+              r'  lsmod | grep -q "^$lsn " && continue',
+              r'  insmod "$m" 2>/dev/null && log "loaded $base"',
+              r'done',
+          ])
+          # replace double backslash with single backslash
+          old_loop = old_loop.replace('\\\\', '\\')
+
+          new_loop = '\n'.join([
+              r'for m in "$KMOD"/mac80211.ko \\',
+              r'         "$KMOD"/ath.ko "$KMOD"/ath9k_hw.ko "$KMOD"/ath9k_common.ko "$KMOD"/ath9k_htc.ko \\',
+              r'         "$KMOD"/mt76.ko "$KMOD"/mt76-usb.ko \\',
+              r'         "$KMOD"/mt76x02-lib.ko "$KMOD"/mt76x02-usb.ko \\',
+              r'         "$KMOD"/mt76x2-common.ko "$KMOD"/*.ko ; do',
+              r'  [ -e "$m" ] || continue',
+              r'  base=$(basename "$m" .ko); lsn=$(echo "$base" | tr ' + "'-' '_'" + r')',
+              r'  lsmod | grep -q "^$lsn " && continue',
+              r'  err=$(insmod "$m" 2>&1) && log "loaded $base" || log "FAILED $base: $err"',
+              r'done',
+          ]).replace('\\\\', '\\')
+
+          assert old_loop in txt, 'old_loop not found in service.sh'
+          txt = txt.replace(old_loop, new_loop, 1)
+          open(p, 'w').write(txt)
+          PATCH_SVC
+          python3 patch_svc.py "$PKG/service.sh"
+          rm -f patch_svc.py
+          sh -n "$PKG/service.sh" && echo "patched service.sh syntax OK"
+
+          # Safe uninstall.sh: unload driver modules cleanly; never unload stock mac80211
+          cat > "$PKG/uninstall.sh" <<'UNINST'
+          #!/system/bin/sh
+          for m in ath9k_htc ath9k_common ath9k_hw ath rtl8xxxu rt2800usb rt2800lib rt2x00usb rt2x00lib mt7601u mt76x0u mt76x0_common mt76x2u mt76x2_common mt76x02_usb mt76x02_lib mt76_usb mt76; do
+            rmmod "$m" 2>/dev/null
+          done
+          UNINST
           cp packaging/action.sh "$PKG/action.sh"
           chmod 755 "$PKG/service.sh" "$PKG/uninstall.sh" "$PKG/action.sh"
           # KernelSU/APatch read the same module.prop; declaring actionIcon is
@@ -840,11 +942,11 @@ jobs:
           # (module.prop/service.sh at the archive root). Zipping ourselves would
           # produce a zip-inside-a-zip that users must extract first.
           echo "module tree ready:"
-          find "$PKG" -maxdepth 2 -type f | sort
+          find "$PKG" -maxdepth 3 -type f | sort
           echo "zipname=gki-usb-wifi-${SHORT}-${DRIVER}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Magisk module (flashable as-is)
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           # The downloaded file is named after this and contains the module tree
